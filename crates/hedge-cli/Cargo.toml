@@ -1,0 +1,26 @@
+[package]
+name = "hedge-cli"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Maintainer, CI, and device-operator CLI for hedge: keygen, source/prebuilt packing, Ed25519 signing, storefront generation, deployment, and cleanup."
+
+[[bin]]
+name = "hedge"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+hedge.workspace = true
+hedge-core.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

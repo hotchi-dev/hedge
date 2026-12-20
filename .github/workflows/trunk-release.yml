@@ -1,0 +1,755 @@
+# Trunk-based two-stage SemVer release workflow for apps using `hedge`.
+#
+# Single trunk (`main`), two deploy stages driven by annotated SemVer Git tags:
+#   1. channel=testing -> annotated tag vX.Y.Z-build.N on an exact green `main` commit;
+#      packs x86-tested vendored source (+ optional x86_64 Linux prebuilt) and signs
+#      `testing/release.json` + `.sig`.
+#   2. channel=stable  -> promotes a verified annotated vX.Y.Z-build.N tag (or rolls back
+#      an older vX.Y.Z at the next patch) to annotated tag vX.Y.Z on that exact commit;
+#      enforces RELEASE_OPERATOR_ID + protected GitHub environment, signs
+#      `stable/release.json` + `.sig`, and renders storefront descriptors.
+name: Trunk Two-Stage Release
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: Target channel (testing = vX.Y.Z-build.N, stable = vX.Y.Z)
+        type: string
+        required: true
+      bump:
+        description: SemVer bump (auto, patch, minor, major)
+        type: string
+        default: auto
+      source_version:
+        description: Optional source tag for stable (specific vX.Y.Z-build.N, or older vX.Y.Z to roll back)
+        type: string
+        default: ""
+      config_path:
+        description: Path to hedge.toml in the caller repository
+        type: string
+        default: hedge.toml
+      feed_base_url:
+        description: Base HTTPS URL where channel manifests and artifacts will be hosted
+        type: string
+        required: true
+      ci_workflow:
+        description: CI workflow path on main that must be green on the exact commit
+        type: string
+        default: .github/workflows/ci.yml
+      stable_environment:
+        description: Protected GitHub Environment used only when publishing stable
+        type: string
+        default: production-release
+      expires_days:
+        description: Manifest validity window in days
+        type: number
+        default: 30
+      vendor_source:
+        description: Run `hedge pack-source --vendor` so private git deps build offline on macOS/Windows
+        type: boolean
+        default: true
+      build_linux_x86_64:
+        description: Also compile and pack an x86_64-unknown-linux-gnu prebuilt archive
+        type: boolean
+        default: false
+      linux_binaries:
+        description: Comma-separated cargo_bin=install_rel_path pairs for Linux x86_64 (e.g. acme=bin/acme)
+        type: string
+        default: ""
+      storefront_targets:
+        description: Comma-separated storefront targets generated on stable (cask,formula,winget,flatpak,installers)
+        type: string
+        default: installers
+      hedge_ref:
+        description: Git ref of hotchi-dev/hedge used to build hedge-cli
+        type: string
+        default: main
+      runner:
+        description: x86 Linux runner label (avoids macOS/Windows GitHub Actions credits)
+        type: string
+        default: ubuntu-24.04
+      artifact_name:
+        description: Artifact name prefix for the uploaded release bundle
+        type: string
+        default: hedge-release
+    outputs:
+      tag:
+        description: Published annotated SemVer Git tag (empty when skipped)
+        value: ${{ jobs.publish.outputs.tag }}
+      version:
+        description: Canonical SemVer version without leading v (empty when skipped)
+        value: ${{ jobs.publish.outputs.version }}
+      channel:
+        description: Published release channel (testing or stable)
+        value: ${{ jobs.publish.outputs.channel }}
+      serial:
+        description: Monotonic per-channel release serial
+        value: ${{ jobs.publish.outputs.serial }}
+      sha:
+        description: Verified main commit SHA
+        value: ${{ jobs.verify.outputs.sha }}
+      source_tag:
+        description: Promoted source tag for stable (empty for testing)
+        value: ${{ jobs.verify.outputs.source_tag }}
+      manifest_sha256:
+        description: SHA-256 of the signed release.json
+        value: ${{ jobs.publish.outputs.manifest_sha256 }}
+      skipped:
+        description: true when a superseded testing commit was skipped
+        value: ${{ jobs.verify.outputs.skipped }}
+    secrets:
+      HEDGE_SIGNING_KEY_JSON:
+        description: Optional Ed25519 signing key JSON (written to 0600 temp file, never in argv)
+        required: false
+      HEDGE_PUBLIC_KEY_JSON:
+        description: Optional trusted public key JSON used to verify release.json.sig before upload
+        required: false
+      HEDGE_READ_TOKEN:
+        description: Optional GitHub token with contents:read for private Git dependencies in the caller workspace
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CHANNEL: ${{ inputs.channel }}
+  BUMP: ${{ inputs.bump }}
+  REQUESTED: ${{ inputs.source_version }}
+  CONFIG_PATH: ${{ inputs.config_path }}
+  FEED_BASE_URL: ${{ inputs.feed_base_url }}
+  CI_WORKFLOW: ${{ inputs.ci_workflow }}
+  STABLE_ENV: ${{ inputs.stable_environment }}
+
+jobs:
+  verify:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      statuses: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      serial: ${{ steps.plan.outputs.serial }}
+      source_tag: ${{ steps.plan.outputs.source_tag }}
+      sha: ${{ steps.proof.outputs.sha }}
+      skipped: ${{ steps.plan.outputs.skipped }}
+    steps:
+      - &authorize
+        id: authorize
+        name: Require a main dispatch and designated stable operator
+        shell: bash
+        env:
+          OPERATOR: ${{ vars.RELEASE_OPERATOR_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]] || {
+            echo "::error::Trunk releases must be dispatched manually from refs/heads/main"
+            exit 1
+          }
+          [[ "$CHANNEL" == "testing" || "$CHANNEL" == "stable" ]] || {
+            echo "::error::channel must be 'testing' or 'stable', got '$CHANNEL'"
+            exit 1
+          }
+          if [[ "$CHANNEL" == "stable" ]]; then
+            [[ -n "$OPERATOR" && "$GITHUB_ACTOR_ID" == "$OPERATOR" && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_ACTOR" ]] || {
+              echo "::error::Stable releases require RELEASE_OPERATOR_ID on every attempt"
+              exit 1
+            }
+          fi
+          case "$BUMP" in auto|patch|minor|major) ;; *)
+            echo "::error::bump must be auto|patch|minor|major, got '$BUMP'"
+            exit 1
+          ;; esac
+          number='(0|[1-9][0-9]*)'
+          if [[ -n "$REQUESTED" ]]; then
+            [[ "$CHANNEL" == "stable" && "$REQUESTED" =~ ^v${number}\.${number}\.${number}(-build\.[1-9][0-9]*)?$ ]] || {
+              echo "::error::source_version is valid only for stable and must be vX.Y.Z or vX.Y.Z-build.N"
+              exit 1
+            }
+          fi
+          [[ "$CI_WORKFLOW" =~ ^\.github/workflows/[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.ya?ml$ ]] || {
+            echo "::error::invalid ci_workflow path: $CI_WORKFLOW"
+            exit 1
+          }
+          [[ "$STABLE_ENV" =~ ^[a-zA-Z0-9_-]+$ ]] || {
+            echo "::error::invalid stable_environment: $STABLE_ENV"
+            exit 1
+          }
+          [[ "$FEED_BASE_URL" =~ ^https://[^[:space:]@#\\]+$ ]] || {
+            echo "::error::feed_base_url must be a clean https:// URL"
+            exit 1
+          }
+
+      - name: Checkout caller repository (full history for ancestry and tags)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - &checkout_hedge
+        name: Checkout hotchi-dev/hedge CLI source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: hotchi-dev/hedge
+          ref: ${{ inputs.hedge_ref }}
+          token: ${{ secrets.HEDGE_READ_TOKEN || github.token }}
+          path: hedge-tool
+          persist-credentials: false
+
+      - &hotchi
+        name: Install pinned hotchi CLI (public GHCR)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned public ghcr.io/hotchi-dev/hotchi v0.3.2 digests (verified by SHA-256).
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)   digest="sha256:f2c992e6ea23f00a871da8b3e68e90259ed86cb4dece2b4ede5b67cace8cc136" ;;
+            Linux/ARM64) digest="sha256:d6f279aa69c173ffb48d465ca564049af54659d5f55986f3b27c8a7613efc60b" ;;
+            *) echo "::error::unsupported runner for hotchi CLI: $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+          esac
+          want="${digest#sha256:}"
+          dir="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/hotchi/$want"
+          if [ ! -f "$dir/hotchi" ] || [ "$(sha256sum "$dir/hotchi" | cut -d' ' -f1)" != "$want" ]; then
+            dir="$RUNNER_TEMP/hotchi-$want"
+            mkdir -p "$dir"
+            response=$(curl -fsS --retry 3 --max-time 30 \
+              "https://ghcr.io/token?scope=repository:hotchi-dev/hotchi:pull&service=ghcr.io")
+            token=$(printf '%s' "$response" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+            [ -n "$token" ] || { echo "::error::failed to obtain anonymous GHCR pull token for ghcr.io/hotchi-dev/hotchi"; exit 1; }
+            printf 'header = "Authorization: Bearer %s"\n' "$token" \
+              | curl -fsSL --retry 3 --max-time 120 -K - -o "$dir/hotchi.part" \
+                "https://ghcr.io/v2/hotchi-dev/hotchi/blobs/$digest"
+            got=$(sha256sum "$dir/hotchi.part" | cut -d' ' -f1)
+            [ "$got" = "$want" ] || { echo "::error::hotchi sha256 mismatch: want $want, got $got"; rm -f "$dir/hotchi.part"; exit 1; }
+            chmod +x "$dir/hotchi.part"
+            mv "$dir/hotchi.part" "$dir/hotchi"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - &rustup_bootstrap
+        name: Get rustup installer on minimal runners
+        run: command -v rustup || hotchi tools install --github-path rustup-init
+
+      - &install_hedge_cli
+        name: Install pinned Rust toolchain and build hedge CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          (cd hedge-tool && rustup toolchain install --profile minimal --no-self-update)
+          cargo build --manifest-path hedge-tool/Cargo.toml --locked --release -p hedge-cli
+          echo "$PWD/hedge-tool/target/release" >> "$GITHUB_PATH"
+
+      - id: plan
+        name: Plan SemVer tag and monotonic channel serial
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd app
+          git tag --merged refs/remotes/origin/main --list 'v*' --sort=-v:refname > "$RUNNER_TEMP/tags.txt"
+          : > "$RUNNER_TEMP/annotations.ndjson"
+          while IFS= read -r existing_tag; do
+            [[ -n "$existing_tag" ]] || continue
+            if [[ "$(git cat-file -t "refs/tags/$existing_tag")" == "tag" ]]; then
+              git for-each-ref --format='%(contents)' "refs/tags/$existing_tag" \
+                | jq -c 'select(type == "object")' 2>/dev/null >> "$RUNNER_TEMP/annotations.ndjson" || true
+            fi
+          done < "$RUNNER_TEMP/tags.txt"
+
+          skipped=false
+          if [[ "$CHANNEL" == "testing" ]]; then
+            # Skip superseded commits if a newer commit on main already holds a -build.N tag
+            # (still allow repairing a partial run for this exact commit SHA).
+            newest_build=""
+            existing_for_sha=""
+            while IFS= read -r existing_tag; do
+              [[ "$existing_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-build\.[1-9][0-9]*$ ]] || continue
+              if [[ -z "$newest_build" ]]; then
+                newest_build="$existing_tag"
+              fi
+              if [[ "$(git rev-parse "refs/tags/$existing_tag^{commit}")" == "$GITHUB_SHA" ]]; then
+                existing_for_sha="$existing_tag"
+                break
+              fi
+            done < "$RUNNER_TEMP/tags.txt"
+
+            if [[ -n "$existing_for_sha" ]]; then
+              test "$(git cat-file -t "refs/tags/$existing_for_sha")" = "tag"
+              git for-each-ref --format='%(contents)' "refs/tags/$existing_for_sha" > "$RUNNER_TEMP/existing-sha-ann.json"
+              existing_serial="$(hedge tag-verify \
+                --annotation-file "$RUNNER_TEMP/existing-sha-ann.json" \
+                --version "$existing_for_sha" \
+                --sha "$GITHUB_SHA" \
+                --channel testing | jq -er '.serial')"
+              {
+                echo "tag=$existing_for_sha"
+                echo "version=${existing_for_sha#v}"
+                echo "serial=$existing_serial"
+                echo "source_tag="
+                echo "skipped=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [[ -n "$newest_build" ]]; then
+              status=0
+              git merge-base --is-ancestor "refs/tags/$newest_build^{commit}" "$GITHUB_SHA" || status=$?
+              if (( status == 1 )); then
+                msg="Skipping $GITHUB_SHA because a newer commit on main already has testing tag $newest_build."
+                echo "::notice::$msg"
+                echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+                skipped=true
+              elif (( status > 1 )); then
+                exit "$status"
+              fi
+            fi
+          fi
+
+          if [[ "$skipped" == "true" ]]; then
+            {
+              echo "tag="
+              echo "version="
+              echo "serial="
+              echo "source_tag="
+              echo "skipped=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          plan_args=(
+            tag-plan
+            --channel "$CHANNEL"
+            --bump "$BUMP"
+            --tags-file "$RUNNER_TEMP/tags.txt"
+            --annotations-file "$RUNNER_TEMP/annotations.ndjson"
+          )
+          if [[ -n "$REQUESTED" ]]; then
+            plan_args+=(--source-version "$REQUESTED")
+          fi
+          plan_json="$(hedge "${plan_args[@]}")"
+          tag="$(jq -er '.tag' <<< "$plan_json")"
+          version="$(jq -er '.version' <<< "$plan_json")"
+          serial="$(jq -er '.serial' <<< "$plan_json")"
+          source_tag="$(jq -r '.source_tag // ""' <<< "$plan_json")"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "serial=$serial"
+            echo "source_tag=$source_tag"
+            echo "skipped=false"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: proof
+        name: Verify exact green main CI (testing) or annotated source tag (stable)
+        if: steps.plan.outputs.skipped != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SRC: main
+          BOOTSTRAP_WORKFLOW: disabled
+          TREE_SCAN: "1"
+          TAG: ${{ steps.plan.outputs.tag }}
+          SOURCE_TAG: ${{ steps.plan.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          cd app
+          if [[ "$CHANNEL" == "testing" ]]; then
+            export SHA="$GITHUB_SHA"
+            hotchi promote verify
+            grep -qx 'match=exact' "$GITHUB_OUTPUT"
+            grep -qx "source-sha=$SHA" "$GITHUB_OUTPUT"
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          else
+            ref="refs/tags/$SOURCE_TAG"
+            test "$(git cat-file -t "$ref")" = "tag"
+            sha="$(git rev-parse --verify "$ref^{commit}")"
+            git merge-base --is-ancestor "$sha" refs/remotes/origin/main || {
+              echo "::error::source tag $SOURCE_TAG ($sha) is not on main"
+              exit 1
+            }
+            source_channel="stable"
+            if [[ "$SOURCE_TAG" == *-build.* ]]; then
+              source_channel="testing"
+            fi
+            git for-each-ref --format='%(contents)' "$ref" > "$RUNNER_TEMP/source-ann.json"
+            hedge tag-verify \
+              --annotation-file "$RUNNER_TEMP/source-ann.json" \
+              --version "$SOURCE_TAG" \
+              --sha "$sha" \
+              --channel "$source_channel" >/dev/null
+
+            dest="refs/tags/$TAG"
+            if git show-ref --verify --quiet "$dest"; then
+              test "$(git cat-file -t "$dest")" = "tag"
+              dest_sha="$(git rev-parse --verify "$dest^{commit}")"
+              [[ "$dest_sha" == "$sha" ]] || {
+                echo "::error::$TAG already exists pointing at $dest_sha instead of $sha"
+                exit 1
+              }
+              git for-each-ref --format='%(contents)' "$dest" > "$RUNNER_TEMP/dest-ann.json"
+              dest_promoted="$(hedge tag-verify \
+                --annotation-file "$RUNNER_TEMP/dest-ann.json" \
+                --version "$TAG" \
+                --sha "$sha" \
+                --channel stable | jq -r '.promoted_from // ""')"
+              [[ "$dest_promoted" == "$SOURCE_TAG" ]] || {
+                echo "::error::$TAG already exists with promoted_from='$dest_promoted' (expected '$SOURCE_TAG')"
+                exit 1
+              }
+            fi
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.skipped != 'true'
+    environment: ${{ inputs.channel == 'stable' && inputs.stable_environment || '' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      channel: ${{ inputs.channel }}
+      serial: ${{ steps.release.outputs.serial }}
+      manifest_sha256: ${{ steps.release.outputs.manifest_sha256 }}
+    steps:
+      - *authorize
+
+      - name: Checkout exact verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+
+      - *checkout_hedge
+      - *hotchi
+      - *rustup_bootstrap
+      - *install_hedge_cli
+
+      - name: Install app Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f app/rust-toolchain.toml || -f app/rust-toolchain ]]; then
+            (cd app && rustup toolchain install --profile minimal --no-self-update)
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+
+      - id: release
+        name: Package, sign, and reserve annotated SemVer tag
+        shell: bash
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+          INITIAL_TAG: ${{ needs.verify.outputs.tag }}
+          INITIAL_SERIAL: ${{ needs.verify.outputs.serial }}
+          SOURCE_TAG: ${{ needs.verify.outputs.source_tag }}
+          EXPIRES_DAYS: ${{ inputs.expires_days }}
+          VENDOR_SOURCE: ${{ inputs.vendor_source }}
+          BUILD_LINUX: ${{ inputs.build_linux_x86_64 }}
+          LINUX_BINARIES: ${{ inputs.linux_binaries }}
+          STOREFRONT_TARGETS: ${{ inputs.storefront_targets }}
+          HEDGE_SIGNING_KEY_JSON: ${{ secrets.HEDGE_SIGNING_KEY_JSON }}
+          HEDGE_PUBLIC_KEY_JSON: ${{ secrets.HEDGE_PUBLIC_KEY_JSON }}
+          HEDGE_READ_TOKEN: ${{ secrets.HEDGE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          askpass=""
+          key_file=""
+          pub_file=""
+          cleanup() {
+            [ -n "$askpass" ] && rm -f "$askpass"
+            [ -n "$key_file" ] && rm -f "$key_file"
+            [ -n "$pub_file" ] && rm -f "$pub_file"
+          }
+          trap cleanup EXIT
+
+          cargo_env=()
+          if [[ -n "${HEDGE_READ_TOKEN:-}" ]]; then
+            askpass="$RUNNER_TEMP/hedge-git-askpass.sh"
+            umask 077
+            {
+              printf '%s\n' '#!/bin/sh'
+              # shellcheck disable=SC2016
+              printf '%s\n' 'case "$1" in'
+              printf '%s\n' '  *Username*) echo x-access-token ;;'
+              # shellcheck disable=SC2016
+              printf '%s\n' '  *) printf "%s" "$HEDGE_READ_TOKEN" ;;'
+              printf '%s\n' 'esac'
+            } > "$askpass"
+            chmod 700 "$askpass"
+            cargo_env=(
+              "GIT_ASKPASS=$askpass"
+              "GIT_TERMINAL_PROMPT=0"
+              "CARGO_NET_GIT_FETCH_WITH_CLI=true"
+            )
+          fi
+
+          app_id="$(sed -nE "s/^[[:space:]]*app_id[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "app/$CONFIG_PATH" | head -n 1)"
+          if [[ -z "$app_id" ]]; then
+            echo "::error::failed to read app_id from app/$CONFIG_PATH"
+            exit 1
+          fi
+          base="${FEED_BASE_URL%/}"
+
+          if [[ -n "${HEDGE_SIGNING_KEY_JSON:-}" ]]; then
+            key_file="$RUNNER_TEMP/hedge-signing.key.json"
+            umask 077
+            printf '%s' "$HEDGE_SIGNING_KEY_JSON" > "$key_file"
+          fi
+          if [[ -n "${HEDGE_PUBLIC_KEY_JSON:-}" ]]; then
+            pub_file="$RUNNER_TEMP/hedge-signing.pub.json"
+            umask 077
+            printf '%s' "$HEDGE_PUBLIC_KEY_JSON" > "$pub_file"
+          fi
+
+          # Compile optional Linux x86_64 binaries once from the exact verified commit.
+          stage_linux=""
+          if [[ "$BUILD_LINUX" == "true" ]]; then
+            if [[ -z "$LINUX_BINARIES" ]]; then
+              echo "::error::build_linux_x86_64=true requires linux_binaries"
+              exit 1
+            fi
+            IFS=',' read -r -a bin_specs <<< "$LINUX_BINARIES"
+            build_args=(build --locked --release)
+            for spec in "${bin_specs[@]}"; do
+              cargo_bin="${spec%%=*}"
+              rel_path="${spec#*=}"
+              if [[ -z "$cargo_bin" || -z "$rel_path" || "$cargo_bin" == "$spec" ]]; then
+                echo "::error::invalid linux_binaries entry (expected cargo_bin=install_rel_path): $spec"
+                exit 1
+              fi
+              build_args+=(--bin "$cargo_bin")
+            done
+            if (( ${#cargo_env[@]} > 0 )); then
+              (cd app && env "${cargo_env[@]}" cargo "${build_args[@]}")
+            else
+              (cd app && cargo "${build_args[@]}")
+            fi
+            stage_linux="$RUNNER_TEMP/linux-stage"
+            rm -rf "$stage_linux"
+            for spec in "${bin_specs[@]}"; do
+              cargo_bin="${spec%%=*}"
+              rel_path="${spec#*=}"
+              mkdir -p "$stage_linux/$(dirname "$rel_path")"
+              install -m 0755 "app/target/release/$cargo_bin" "$stage_linux/$rel_path"
+            done
+          fi
+
+          build_bundle() {
+            local ver="$1"
+            local ser="$2"
+            local out_dir="$PWD/dist-bundle"
+            rm -rf "$out_dir"
+            mkdir -p "$out_dir/$CHANNEL" "$out_dir/artifacts" "$out_dir/storefronts"
+
+            local src_name="${app_id}-${ver}-src.tar.gz"
+            local src_args=(pack-source --repo app --out "$out_dir/artifacts/$src_name")
+            local manifest_args=(
+              manifest
+              --config "app/$CONFIG_PATH"
+              --version "$ver"
+              --serial "$ser"
+              --channel "$CHANNEL"
+              --expires-days "$EXPIRES_DAYS"
+              --commit "$SHA"
+              --out "$out_dir/$CHANNEL/release.json"
+            )
+            if [[ "$VENDOR_SOURCE" == "true" ]]; then
+              src_args+=(--vendor)
+              manifest_args+=(--offline-source)
+            fi
+            local src_json
+            if (( ${#cargo_env[@]} > 0 )); then
+              src_json="$(env "${cargo_env[@]}" hedge "${src_args[@]}")"
+            else
+              src_json="$(hedge "${src_args[@]}")"
+            fi
+            SOURCE_SHA256="$(jq -er '.sha256' <<< "$src_json")"
+            manifest_args+=(--source-file "$out_dir/artifacts/$src_name=${base}/artifacts/${src_name}")
+
+            if [[ "$BUILD_LINUX" == "true" ]]; then
+              local linux_name="${app_id}-${ver}-x86_64-unknown-linux-gnu.tar.gz"
+              hedge pack --input "$stage_linux" --out "$out_dir/artifacts/$linux_name" >/dev/null
+              manifest_args+=(--artifact-file "x86_64-unknown-linux-gnu=$out_dir/artifacts/$linux_name=${base}/artifacts/${linux_name}=tar_gz")
+            fi
+
+            hedge "${manifest_args[@]}"
+            MANIFEST_SHA256="$(sha256sum "$out_dir/$CHANNEL/release.json" | cut -d' ' -f1)"
+
+            if [[ -n "$key_file" ]]; then
+              hedge sign \
+                --manifest "$out_dir/$CHANNEL/release.json" \
+                --key-file "$key_file" \
+                --out "$out_dir/$CHANNEL/release.json.sig"
+              if [[ -n "$pub_file" ]]; then
+                hedge verify \
+                  --manifest "$out_dir/$CHANNEL/release.json" \
+                  --sig "$out_dir/$CHANNEL/release.json.sig" \
+                  --pubkey-file "$pub_file"
+              fi
+            else
+              echo "::notice::HEDGE_SIGNING_KEY_JSON not set; bundle generated unsigned"
+            fi
+
+            if [[ "$CHANNEL" == "stable" && -n "$STOREFRONT_TARGETS" ]]; then
+              hedge storefront \
+                --config "app/$CONFIG_PATH" \
+                --manifest "$out_dir/$CHANNEL/release.json" \
+                --out-dir "$out_dir/storefronts" \
+                --targets "$STOREFRONT_TARGETS"
+            fi
+          }
+
+          TAG="$INITIAL_TAG"
+          SERIAL="$INITIAL_SERIAL"
+          VERSION="${TAG#v}"
+          MANIFEST_SHA256=""
+          SOURCE_SHA256=""
+
+          # Reserve the annotated SemVer Git tag atomically (retry up to 5 times on testing race).
+          for attempt in 1 2 3 4 5; do
+            (
+              cd app
+              git fetch --no-tags origin 'refs/heads/main:refs/remotes/origin/main' 'refs/tags/v*:refs/tags/v*'
+            )
+            if (( attempt > 1 )) && [[ "$CHANNEL" == "testing" ]]; then
+              (
+                cd app
+                git tag --merged refs/remotes/origin/main --list 'v*' --sort=-v:refname > "$RUNNER_TEMP/tags.txt"
+                : > "$RUNNER_TEMP/annotations.ndjson"
+                while IFS= read -r existing_tag; do
+                  [[ -n "$existing_tag" ]] || continue
+                  if [[ "$(git cat-file -t "refs/tags/$existing_tag")" == "tag" ]]; then
+                    git for-each-ref --format='%(contents)' "refs/tags/$existing_tag" \
+                      | jq -c 'select(type == "object")' 2>/dev/null >> "$RUNNER_TEMP/annotations.ndjson" || true
+                  fi
+                done < "$RUNNER_TEMP/tags.txt"
+              )
+              replan="$(hedge tag-plan \
+                --channel testing \
+                --bump "$BUMP" \
+                --tags-file "$RUNNER_TEMP/tags.txt" \
+                --annotations-file "$RUNNER_TEMP/annotations.ndjson")"
+              TAG="$(jq -er '.tag' <<< "$replan")"
+              VERSION="$(jq -er '.version' <<< "$replan")"
+              SERIAL="$(jq -er '.serial' <<< "$replan")"
+            fi
+
+            build_bundle "$VERSION" "$SERIAL"
+
+            annotation="$(jq -cnS \
+              --arg app_id "$app_id" \
+              --arg version "$VERSION" \
+              --arg sha "$SHA" \
+              --arg channel "$CHANNEL" \
+              --argjson serial "$SERIAL" \
+              --arg manifest_sha256 "$MANIFEST_SHA256" \
+              --arg source_sha256 "$SOURCE_SHA256" \
+              --arg promoted_from "$SOURCE_TAG" \
+              '{
+                schema: 1,
+                app_id: $app_id,
+                version: $version,
+                sha: $sha,
+                channel: $channel,
+                serial: $serial,
+                manifest_sha256: $manifest_sha256,
+                source_sha256: $source_sha256
+              } | if $promoted_from != "" then .promoted_from = $promoted_from else . end')"
+
+            verify_existing_tag() {
+              (cd app && git for-each-ref --format='%(contents)' "$ref") > "$RUNNER_TEMP/existing-ann.json"
+              local verified_json
+              verified_json="$(hedge tag-verify \
+                --annotation-file "$RUNNER_TEMP/existing-ann.json" \
+                --version "$TAG" \
+                --sha "$SHA" \
+                --channel "$CHANNEL")"
+              if [[ "$CHANNEL" == "stable" ]]; then
+                local existing_from
+                existing_from="$(jq -r '.promoted_from // ""' <<< "$verified_json")"
+                [[ "$existing_from" == "$SOURCE_TAG" ]] || {
+                  echo "::error::$TAG already exists with promoted_from='$existing_from' (expected '$SOURCE_TAG')"
+                  exit 1
+                }
+              fi
+            }
+
+            ref="refs/tags/$TAG"
+            if (cd app && git show-ref --verify --quiet "$ref"); then
+              verify_existing_tag
+              break
+            fi
+
+            (
+              cd app
+              git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                tag -a "$TAG" "$SHA" -m "$annotation"
+            )
+            if (cd app && git push origin "$ref"); then
+              break
+            fi
+
+            (
+              cd app
+              git tag -d "$TAG" >/dev/null
+              git fetch --no-tags origin "$ref:$ref"
+            )
+            existing_sha="$(cd app && git rev-parse --verify "$ref^{commit}")"
+            if [[ "$CHANNEL" == "stable" || "$existing_sha" == "$SHA" ]]; then
+              verify_existing_tag
+              break
+            fi
+            if (( attempt == 5 )); then
+              echo "::error::Could not reserve release tag after $attempt attempts"
+              exit 1
+            fi
+          done
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "serial=$SERIAL"
+            echo "manifest_sha256=$MANIFEST_SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### ${CHANNEL} · \`${TAG}\` (serial ${SERIAL})"
+            echo
+            echo "- Commit: \`${SHA}\`"
+            if [[ -n "$SOURCE_TAG" ]]; then
+              echo "- Promoted from: \`${SOURCE_TAG}\`"
+            fi
+            echo "- Manifest SHA-256: \`${MANIFEST_SHA256}\`"
+            echo "- Source SHA-256: \`${SOURCE_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Scrub temporary signing key
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/hedge-signing.key.json" "$RUNNER_TEMP/hedge-signing.pub.json" "$RUNNER_TEMP/hedge-git-askpass.sh"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}-${{ inputs.channel }}-${{ steps.release.outputs.tag }}
+          path: dist-bundle/
+          if-no-files-found: error
+          retention-days: 14

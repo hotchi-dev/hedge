@@ -1,0 +1,5 @@
+# >>> hotchi-standard rustfmt
+style_edition = "2024"
+use_field_init_shorthand = true
+use_try_shorthand = true
+# <<< hotchi-standard rustfmt

@@ -1,0 +1,36 @@
+[advisories]
+
+[licenses]
+# Exact cryptographic and TLS dependencies for Ed25519 verification and ureq/rustls.
+exceptions = [
+  { name = "aws-lc-rs", version = "=1.20.0", allow = ["ISC"] },
+  { name = "aws-lc-sys", version = "=0.48.0", allow = ["ISC", "BSD-3-Clause"] },
+  { name = "curve25519-dalek", version = "=5.1.0", allow = ["BSD-3-Clause"] },
+  { name = "ed25519-dalek", version = "=3.0.0", allow = ["BSD-3-Clause"] },
+  { name = "rustls-webpki", version = "=0.103.17", allow = ["ISC"] },
+  { name = "subtle", version = "=2.6.1", allow = ["BSD-3-Clause"] },
+  { name = "untrusted", version = "=0.9.0", allow = ["ISC"] },
+  { name = "webpki-roots", version = "=1.0.12", allow = ["CDLA-Permissive-2.0"] },
+]
+private = { ignore = true }
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+
+# >>> hotchi-standard deny
+[bans]
+multiple-versions = "deny"
+deny = [
+  { crate = "bincode", reason = "RUSTSEC-2025-0141, unmaintained" },
+  { crate = "openssl", use-instead = "rustls" },
+  { crate = "ctor", reason = "no code before main()" },
+]
+# Add skip = [...] after the closing marker. Each skip names what forces the
+# split and when to revisit it.
+# <<< hotchi-standard deny
+# curve25519-dalek-derive 0.1.1 and zeroize_derive 1.5.0 still require syn 2 while
+# serde/clap/thiserror use syn 3; rustix/tempfile still require windows-sys 0.61 /
+# windows-link 0.2 while zip 9 uses windows-sys 0.101 / windows-link 0.101.
+skip = [
+  { name = "syn", version = "=2.0.119" },
+  { name = "windows-link", version = "=0.2.1" },
+  { name = "windows-sys", version = "=0.61.2" },
+]

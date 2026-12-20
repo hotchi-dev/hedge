@@ -1,0 +1,96 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hedge-core",
+    "crates/hedge",
+    "crates/hedge-cli",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+version = "0.3.0"
+license = "MIT OR Apache-2.0"
+publish = false
+repository = "https://github.com/hotchi-dev/hedge"
+
+[workspace.dependencies]
+hedge-core = { path = "crates/hedge-core" }
+hedge = { path = "crates/hedge" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.4"
+hex = "0.4"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+thiserror = "2"
+toml = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+# >>> hotchi-standard workspace-lints
+[workspace.lints.rust]
+unsafe_code = "deny"              # allow per item: #[allow(unsafe_code, reason = "...")]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+unknown_lints = { level = "deny", priority = -1 }              # a lint name Clippy does not know fails
+renamed_and_removed_lints = { level = "deny", priority = -1 }  # so does a removed or renamed one
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"             # a CLI allows it at the crate root, with a reason
+todo = "warn"
+clone_on_ref_ptr = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+large_futures = "warn"
+wildcard_dependencies = "warn"
+# memory and copies
+ref_option = "warn"
+ref_option_ref = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+large_types_passed_by_value = "warn"
+unnecessary_box_returns = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+linkedlist = "warn"
+zero_sized_map_values = "warn"
+large_stack_frames = "warn"
+# allocation and iteration
+format_collect = "warn"
+flat_map_option = "warn"
+string_add_assign = "warn"
+manual_string_new = "warn"
+needless_for_each = "warn"
+iter_with_drain = "warn"
+set_contains_or_insert = "warn"
+stable_sort_primitive = "warn"
+unnecessary_join = "warn"
+naive_bytecount = "warn"
+read_zero_byte_vec = "warn"
+path_buf_push_overwrite = "warn"
+unused_async = "warn"
+# API shape
+enum_glob_use = "warn"
+fn_params_excessive_bools = "warn"
+# <<< hotchi-standard workspace-lints
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

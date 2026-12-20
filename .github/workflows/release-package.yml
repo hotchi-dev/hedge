@@ -1,0 +1,320 @@
+name: Reusable x86 Release Package
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: Path to hedge.toml in the caller repository
+        type: string
+        default: hedge.toml
+      version:
+        description: Release SemVer version (without leading v)
+        type: string
+        required: true
+      serial:
+        description: Monotonic release serial number
+        type: number
+        required: true
+      channel:
+        description: Release channel (e.g. stable, preview, testing)
+        type: string
+        default: stable
+      feed_base_url:
+        description: Base HTTPS URL where channel manifests and artifacts will be hosted
+        type: string
+        required: true
+      expires_days:
+        description: Manifest validity window in days
+        type: number
+        default: 30
+      vendor_source:
+        description: Run `hedge pack-source --vendor` so private git deps build offline on macOS/Windows
+        type: boolean
+        default: true
+      build_linux_x86_64:
+        description: Also compile and pack an x86_64-unknown-linux-gnu prebuilt archive
+        type: boolean
+        default: false
+      linux_binaries:
+        description: Comma-separated cargo_bin=install_rel_path pairs for Linux x86_64 (e.g. acme=bin/acme)
+        type: string
+        default: ""
+      storefront_targets:
+        description: Comma-separated storefront targets (cask,formula,winget,flatpak,installers)
+        type: string
+        default: installers
+      hedge_ref:
+        description: Git ref of hotchi-dev/hedge used to build hedge-cli
+        type: string
+        default: main
+      runner:
+        description: x86 Linux runner label (avoids macOS/Windows GitHub Actions credits)
+        type: string
+        default: ubuntu-24.04
+      run_tests:
+        description: Run `cargo test --locked --workspace` on x86 Linux before packing
+        type: boolean
+        default: true
+      artifact_name:
+        description: Uploaded GitHub Actions artifact name for the signed release bundle
+        type: string
+        default: hedge-release-bundle
+    secrets:
+      HEDGE_SIGNING_KEY_JSON:
+        description: Optional Ed25519 signing key JSON (written to 0600 temp file, never in argv)
+        required: false
+      HEDGE_PUBLIC_KEY_JSON:
+        description: Optional trusted public key JSON used to verify release.json.sig before upload
+        required: false
+      HEDGE_READ_TOKEN:
+        description: Optional GitHub token with contents:read for private Git dependencies in the caller workspace
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+
+      - name: Checkout hotchi-dev/hedge CLI source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: hotchi-dev/hedge
+          ref: ${{ inputs.hedge_ref }}
+          token: ${{ secrets.HEDGE_READ_TOKEN || github.token }}
+          path: hedge-tool
+          persist-credentials: false
+
+      - name: Install pinned hotchi CLI (public GHCR)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned public ghcr.io/hotchi-dev/hotchi v0.3.2 digests (verified by SHA-256).
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)   digest="sha256:f2c992e6ea23f00a871da8b3e68e90259ed86cb4dece2b4ede5b67cace8cc136" ;;
+            Linux/ARM64) digest="sha256:d6f279aa69c173ffb48d465ca564049af54659d5f55986f3b27c8a7613efc60b" ;;
+            *) echo "::error::unsupported runner for hotchi CLI: $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+          esac
+          want="${digest#sha256:}"
+          dir="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/hotchi/$want"
+          if [ ! -f "$dir/hotchi" ] || [ "$(sha256sum "$dir/hotchi" | cut -d' ' -f1)" != "$want" ]; then
+            dir="$RUNNER_TEMP/hotchi-$want"
+            mkdir -p "$dir"
+            response=$(curl -fsS --retry 3 --max-time 30 \
+              "https://ghcr.io/token?scope=repository:hotchi-dev/hotchi:pull&service=ghcr.io")
+            token=$(printf '%s' "$response" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+            [ -n "$token" ] || { echo "::error::failed to obtain anonymous GHCR pull token for ghcr.io/hotchi-dev/hotchi"; exit 1; }
+            printf 'header = "Authorization: Bearer %s"\n' "$token" \
+              | curl -fsSL --retry 3 --max-time 120 -K - -o "$dir/hotchi.part" \
+                "https://ghcr.io/v2/hotchi-dev/hotchi/blobs/$digest"
+            got=$(sha256sum "$dir/hotchi.part" | cut -d' ' -f1)
+            [ "$got" = "$want" ] || { echo "::error::hotchi sha256 mismatch: want $want, got $got"; rm -f "$dir/hotchi.part"; exit 1; }
+            chmod +x "$dir/hotchi.part"
+            mv "$dir/hotchi.part" "$dir/hotchi"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Get rustup installer on minimal runners
+        run: command -v rustup || hotchi tools install --github-path rustup-init
+
+      - name: Install pinned Rust toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          (cd hedge-tool && rustup toolchain install --profile minimal --no-self-update)
+          if [ -f app/rust-toolchain.toml ] || [ -f app/rust-toolchain ]; then
+            (cd app && rustup toolchain install --profile minimal --no-self-update)
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+
+      - name: Build hedge CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path hedge-tool/Cargo.toml --locked --release -p hedge-cli
+          echo "$PWD/hedge-tool/target/release" >> "$GITHUB_PATH"
+
+      - name: Run x86 Linux test suite
+        if: ${{ inputs.run_tests }}
+        shell: bash
+        env:
+          HEDGE_READ_TOKEN: ${{ secrets.HEDGE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          askpass=""
+          cleanup() { [ -n "$askpass" ] && rm -f "$askpass"; }
+          trap cleanup EXIT
+          if [ -n "${HEDGE_READ_TOKEN:-}" ]; then
+            askpass="$RUNNER_TEMP/hedge-git-askpass.sh"
+            umask 077
+            cat <<'ASKPASS' > "$askpass"
+          #!/bin/sh
+          case "$1" in *Username*) echo x-access-token ;; *) printf "%s" "$HEDGE_READ_TOKEN" ;; esac
+          ASKPASS
+            chmod 700 "$askpass"
+            export GIT_ASKPASS="$askpass"
+            export GIT_TERMINAL_PROMPT=0
+            export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          fi
+          (cd app && cargo test --locked --workspace)
+
+      - name: Pack signed source snapshot and optional Linux x86_64 artifact
+        shell: bash
+        env:
+          CONFIG_PATH: ${{ inputs.config_path }}
+          VERSION: ${{ inputs.version }}
+          SERIAL: ${{ inputs.serial }}
+          CHANNEL: ${{ inputs.channel }}
+          FEED_BASE_URL: ${{ inputs.feed_base_url }}
+          EXPIRES_DAYS: ${{ inputs.expires_days }}
+          VENDOR_SOURCE: ${{ inputs.vendor_source }}
+          BUILD_LINUX: ${{ inputs.build_linux_x86_64 }}
+          LINUX_BINARIES: ${{ inputs.linux_binaries }}
+          STOREFRONT_TARGETS: ${{ inputs.storefront_targets }}
+          COMMIT_SHA: ${{ github.sha }}
+          HEDGE_READ_TOKEN: ${{ secrets.HEDGE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          askpass=""
+          cleanup() { [ -n "$askpass" ] && rm -f "$askpass"; }
+          trap cleanup EXIT
+          if [ -n "${HEDGE_READ_TOKEN:-}" ]; then
+            askpass="$RUNNER_TEMP/hedge-git-askpass.sh"
+            umask 077
+            cat <<'ASKPASS' > "$askpass"
+          #!/bin/sh
+          case "$1" in *Username*) echo x-access-token ;; *) printf "%s" "$HEDGE_READ_TOKEN" ;; esac
+          ASKPASS
+            chmod 700 "$askpass"
+            export GIT_ASKPASS="$askpass"
+            export GIT_TERMINAL_PROMPT=0
+            export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          fi
+
+          out_dir="$PWD/dist-bundle"
+          mkdir -p "$out_dir/$CHANNEL" "$out_dir/artifacts" "$out_dir/storefronts"
+
+          app_id="$(sed -nE "s/^[[:space:]]*app_id[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "app/$CONFIG_PATH" | head -n 1)"
+          if [ -z "$app_id" ]; then
+            echo "failed to read app_id from app/$CONFIG_PATH" >&2
+            exit 1
+          fi
+          base="${FEED_BASE_URL%/}"
+
+          src_name="${app_id}-${VERSION}-src.tar.gz"
+          src_args=(pack-source --repo app --out "$out_dir/artifacts/$src_name")
+          manifest_args=(
+            manifest
+            --config "app/$CONFIG_PATH"
+            --version "$VERSION"
+            --serial "$SERIAL"
+            --channel "$CHANNEL"
+            --expires-days "$EXPIRES_DAYS"
+            --commit "$COMMIT_SHA"
+            --out "$out_dir/$CHANNEL/release.json"
+          )
+          if [ "$VENDOR_SOURCE" = "true" ]; then
+            src_args+=(--vendor)
+            manifest_args+=(--offline-source)
+          fi
+
+          hedge "${src_args[@]}"
+          manifest_args+=(--source-file "$out_dir/artifacts/$src_name=${base}/artifacts/${src_name}")
+
+          if [ "$BUILD_LINUX" = "true" ]; then
+            if [ -z "$LINUX_BINARIES" ]; then
+              echo "build_linux_x86_64=true requires linux_binaries (comma-separated cargo_bin=install_rel_path)" >&2
+              exit 1
+            fi
+            IFS=',' read -r -a bin_specs <<< "$LINUX_BINARIES"
+            build_args=(build --locked --release)
+            for spec in "${bin_specs[@]}"; do
+              cargo_bin="${spec%%=*}"
+              rel_path="${spec#*=}"
+              if [ -z "$cargo_bin" ] || [ -z "$rel_path" ] || [ "$cargo_bin" = "$spec" ]; then
+                echo "invalid linux_binaries entry (expected cargo_bin=install_rel_path): $spec" >&2
+                exit 1
+              fi
+              build_args+=(--bin "$cargo_bin")
+            done
+            (cd app && cargo "${build_args[@]}")
+
+            stage_dir="$RUNNER_TEMP/linux-stage"
+            rm -rf "$stage_dir"
+            for spec in "${bin_specs[@]}"; do
+              cargo_bin="${spec%%=*}"
+              rel_path="${spec#*=}"
+              mkdir -p "$stage_dir/$(dirname "$rel_path")"
+              install -m 0755 "app/target/release/$cargo_bin" "$stage_dir/$rel_path"
+            done
+            linux_name="${app_id}-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            hedge pack --input "$stage_dir" --out "$out_dir/artifacts/$linux_name"
+            manifest_args+=(--artifact-file "x86_64-unknown-linux-gnu=$out_dir/artifacts/$linux_name=${base}/artifacts/${linux_name}=tar_gz")
+          fi
+
+          hedge "${manifest_args[@]}"
+
+          if [ -n "$STOREFRONT_TARGETS" ]; then
+            hedge storefront \
+              --config "app/$CONFIG_PATH" \
+              --manifest "$out_dir/$CHANNEL/release.json" \
+              --out-dir "$out_dir/storefronts" \
+              --targets "$STOREFRONT_TARGETS"
+          fi
+
+      - name: Sign and verify release manifest
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          HEDGE_SIGNING_KEY_JSON: ${{ secrets.HEDGE_SIGNING_KEY_JSON }}
+          HEDGE_PUBLIC_KEY_JSON: ${{ secrets.HEDGE_PUBLIC_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HEDGE_SIGNING_KEY_JSON:-}" ]; then
+            echo "HEDGE_SIGNING_KEY_JSON not provided; skipping signing (dry-run bundle)"
+            exit 0
+          fi
+          key_file="$RUNNER_TEMP/hedge-signing.key.json"
+          pub_file="$RUNNER_TEMP/hedge-signing.pub.json"
+          umask 077
+          printf '%s' "$HEDGE_SIGNING_KEY_JSON" > "$key_file"
+          hedge sign \
+            --manifest "$PWD/dist-bundle/$CHANNEL/release.json" \
+            --key-file "$key_file" \
+            --out "$PWD/dist-bundle/$CHANNEL/release.json.sig"
+          if [ -n "${HEDGE_PUBLIC_KEY_JSON:-}" ]; then
+            printf '%s' "$HEDGE_PUBLIC_KEY_JSON" > "$pub_file"
+            hedge verify \
+              --manifest "$PWD/dist-bundle/$CHANNEL/release.json" \
+              --sig "$PWD/dist-bundle/$CHANNEL/release.json.sig" \
+              --pubkey-file "$pub_file"
+          fi
+
+      - name: Scrub temporary signing key
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/hedge-signing.key.json" "$RUNNER_TEMP/hedge-signing.pub.json" "$RUNNER_TEMP/hedge-git-askpass.sh"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: dist-bundle/
+          if-no-files-found: error
+          retention-days: 14

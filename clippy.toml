@@ -1,0 +1,6 @@
+# >>> hotchi-standard clippy
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+future-size-threshold = 16384
+avoid-breaking-exported-api = false
+# <<< hotchi-standard clippy

@@ -1,0 +1,93 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# This repository is public: GitHub-hosted runners are free here, and the org's
+# self-hosted (k3s) runner group must never serve a public repository, so
+# no job follows vars.CI_RUNNER.
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &hotchi
+        name: Install pinned hotchi CLI (public GHCR)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned public ghcr.io/hotchi-dev/hotchi v0.3.2 digests (verified by SHA-256).
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)   digest="sha256:f2c992e6ea23f00a871da8b3e68e90259ed86cb4dece2b4ede5b67cace8cc136" ;;
+            Linux/ARM64) digest="sha256:d6f279aa69c173ffb48d465ca564049af54659d5f55986f3b27c8a7613efc60b" ;;
+            *) echo "::error::unsupported runner for hotchi CLI: $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+          esac
+          want="${digest#sha256:}"
+          dir="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/hotchi/$want"
+          if [ ! -f "$dir/hotchi" ] || [ "$(sha256sum "$dir/hotchi" | cut -d' ' -f1)" != "$want" ]; then
+            dir="$RUNNER_TEMP/hotchi-$want"
+            mkdir -p "$dir"
+            response=$(curl -fsS --retry 3 --max-time 30 \
+              "https://ghcr.io/token?scope=repository:hotchi-dev/hotchi:pull&service=ghcr.io")
+            token=$(printf '%s' "$response" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+            [ -n "$token" ] || { echo "::error::failed to obtain anonymous GHCR pull token for ghcr.io/hotchi-dev/hotchi"; exit 1; }
+            printf 'header = "Authorization: Bearer %s"\n' "$token" \
+              | curl -fsSL --retry 3 --max-time 120 -K - -o "$dir/hotchi.part" \
+                "https://ghcr.io/v2/hotchi-dev/hotchi/blobs/$digest"
+            got=$(sha256sum "$dir/hotchi.part" | cut -d' ' -f1)
+            [ "$got" = "$want" ] || { echo "::error::hotchi sha256 mismatch: want $want, got $got"; rm -f "$dir/hotchi.part"; exit 1; }
+            chmod +x "$dir/hotchi.part"
+            mv "$dir/hotchi.part" "$dir/hotchi"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+      - &bootstrap
+        name: Get rustup installer on minimal runners
+        run: command -v rustup || hotchi tools install --github-path rustup-init
+      - &rust
+        name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
+      - run: rustup component add rustfmt clippy
+      - run: hotchi tools install --github-path cargo-deny
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo deny --locked check
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *hotchi
+      - *bootstrap
+      - *rust
+      - run: hotchi tools install --github-path cargo-nextest
+      - run: cargo nextest run --locked --workspace --no-tests=fail
+      - run: cargo test --locked --workspace --doc
+      - run: cargo build --locked --release -p hedge-cli
+
+  gate:
+    if: always()
+    needs: [quality, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *hotchi
+      - run: hotchi gate --mode all
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
