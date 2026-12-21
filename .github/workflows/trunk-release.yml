@@ -365,11 +365,13 @@ jobs:
           cd app
           if [[ "$CHANNEL" == "testing" ]]; then
             export SHA="$GITHUB_SHA"
-            # The verifier fetches the caller's main branch. Let Git use
-            # this step's read-only GH_TOKEN without persisting credentials.
-            GIT_CONFIG_COUNT=1 \
+            # The verifier fetches the caller's main branch. Reset inherited
+            # helpers first so none can store the step's read-only GH_TOKEN.
+            GIT_CONFIG_COUNT=2 \
               GIT_CONFIG_KEY_0="credential.${GITHUB_SERVER_URL}.helper" \
-              GIT_CONFIG_VALUE_0='!gh auth git-credential' \
+              GIT_CONFIG_VALUE_0='' \
+              GIT_CONFIG_KEY_1="credential.${GITHUB_SERVER_URL}.helper" \
+              GIT_CONFIG_VALUE_1='!gh auth git-credential' \
               GIT_TERMINAL_PROMPT=0 hotchi promote verify
             grep -qx 'match=exact' "$GITHUB_OUTPUT"
             grep -qx "source-sha=$SHA" "$GITHUB_OUTPUT"
