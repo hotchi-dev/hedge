@@ -168,7 +168,7 @@ winget_id = "Example.AcmeCli"
 
 ### Option A: Trunk-Based Two-Stage SemVer Release Workflow (recommended)
 
-Apps land all PRs into protected `main` (no long-lived `testing` branch) and release in two stages using annotated SemVer Git tags:
+Apps land all PRs into protected `main` and release in two stages using annotated SemVer Git tags. The push workflow on that commit must have a successful `gate` check and a separate successful build or test job. The verifier uses the caller's read-only GitHub token to fetch private branches. No extra token is needed for the caller's repository.
 
 1. **Stage 1 (`testing`):** Dispatch `channel=testing` on `main`. `.github/workflows/trunk-release.yml` proves exact green CI on `main`, plans the next `vX.Y.Z-build.N` tag and monotonic `testing` serial via `hedge tag-plan`, packs the vendored source snapshot (plus optional Linux x86_64 binaries), signs `testing/release.json` + `.sig`, and pushes the annotated `vX.Y.Z-build.N` tag.
 2. **Stage 2 (`stable`):** Dispatch `channel=stable` on `main` (enforces `RELEASE_OPERATOR_ID` on every attempt and runs in the protected `production-release` environment). The workflow verifies the annotated `vX.Y.Z-build.N` tag (or an older `vX.Y.Z` for rollback at the next patch) on `main`, checks out that exact tested commit, signs `stable/release.json` + `.sig`, renders storefronts (`install.sh`, Homebrew, Winget, Flatpak), and pushes the annotated `vX.Y.Z` tag with `promoted_from`.

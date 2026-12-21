@@ -365,7 +365,12 @@ jobs:
           cd app
           if [[ "$CHANNEL" == "testing" ]]; then
             export SHA="$GITHUB_SHA"
-            hotchi promote verify
+            # The verifier fetches the caller's main branch. Let Git use
+            # this step's read-only GH_TOKEN without persisting credentials.
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="credential.${GITHUB_SERVER_URL}.helper" \
+              GIT_CONFIG_VALUE_0='!gh auth git-credential' \
+              GIT_TERMINAL_PROMPT=0 hotchi promote verify
             grep -qx 'match=exact' "$GITHUB_OUTPUT"
             grep -qx "source-sha=$SHA" "$GITHUB_OUTPUT"
             echo "sha=$SHA" >> "$GITHUB_OUTPUT"
@@ -472,9 +477,9 @@ jobs:
           key_file=""
           pub_file=""
           cleanup() {
-            [ -n "$askpass" ] && rm -f "$askpass"
-            [ -n "$key_file" ] && rm -f "$key_file"
-            [ -n "$pub_file" ] && rm -f "$pub_file"
+            for file in "$askpass" "$key_file" "$pub_file"; do
+              if [[ -n "$file" ]]; then rm -f -- "$file"; fi
+            done
           }
           trap cleanup EXIT
 
