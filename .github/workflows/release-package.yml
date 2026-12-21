@@ -157,7 +157,7 @@ jobs:
         run: |
           set -euo pipefail
           askpass=""
-          cleanup() { [ -n "$askpass" ] && rm -f "$askpass"; }
+          cleanup() { if [[ -n "$askpass" ]]; then rm -f -- "$askpass"; fi; }
           trap cleanup EXIT
           if [ -n "${HEDGE_READ_TOKEN:-}" ]; then
             askpass="$RUNNER_TEMP/hedge-git-askpass.sh"
@@ -191,7 +191,7 @@ jobs:
         run: |
           set -euo pipefail
           askpass=""
-          cleanup() { [ -n "$askpass" ] && rm -f "$askpass"; }
+          cleanup() { if [[ -n "$askpass" ]]; then rm -f -- "$askpass"; fi; }
           trap cleanup EXIT
           if [ -n "${HEDGE_READ_TOKEN:-}" ]; then
             askpass="$RUNNER_TEMP/hedge-git-askpass.sh"
